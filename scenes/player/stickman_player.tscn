@@ -1,0 +1,123 @@
+[gd_scene load_steps=10 format=3]
+
+[ext_resource type="Script" path="res://scripts/player/stickman_player.gd" id="1_player"]
+[ext_resource type="PackedScene" path="res://assets/characters/player/stickman/Stickman.glb" id="2_stickman"]
+[ext_resource type="Script" path="res://scripts/player/spring_arm_offset.gd" id="3_spring"]
+[ext_resource type="Script" path="res://scripts/player/combat_component.gd" id="4_combat"]
+[ext_resource type="Shader" path="res://shaders/shield.gdshader" id="5_shield_shader"]
+
+[sub_resource type="CapsuleShape3D" id="CapsuleShape3D_1"]
+radius = 0.4
+height = 1.9
+
+[sub_resource type="SphereShape3D" id="SphereShape3D_hitbox"]
+radius = 2.0
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_shield"]
+shader = ExtResource("5_shield_shader")
+
+[sub_resource type="SphereMesh" id="SphereMesh_shield"]
+radius = 0.9
+height = 2.2
+radial_segments = 16
+rings = 8
+
+[node name="StickmanPlayer" type="CharacterBody3D"]
+script = ExtResource("1_player")
+collision_layer = 1
+collision_mask = 3
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.95, 0)
+shape = SubResource("CapsuleShape3D_1")
+
+[node name="Hurtbox" type="Area3D" parent="."]
+collision_layer = 1
+collision_mask = 0
+monitorable = true
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Hurtbox"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.95, 0)
+shape = SubResource("CapsuleShape3D_1")
+
+[node name="Hitbox" type="Area3D" parent="."]
+collision_layer = 0
+collision_mask = 1
+monitorable = false
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Hitbox"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.0, 0)
+shape = SubResource("SphereShape3D_hitbox")
+
+[node name="Stickman" parent="." instance=ExtResource("2_stickman")]
+
+[node name="WeaponAnchorR" type="BoneAttachment3D" parent="Stickman/StickmanArmature/Skeleton3D"]
+bone_name = "weapon.R"
+
+[node name="WeaponAnchorL" type="BoneAttachment3D" parent="Stickman/StickmanArmature/Skeleton3D"]
+bone_name = "weapon.L"
+
+[node name="SpringArmOffset" type="Node3D" parent="."]
+script = ExtResource("3_spring")
+_spring_arm = NodePath("SpringArm3D")
+
+[node name="SpringArm3D" type="SpringArm3D" parent="SpringArmOffset"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0)
+collision_mask = 0
+spring_length = 5.0
+
+[node name="Camera3D" type="Camera3D" parent="SpringArmOffset/SpringArm3D"]
+
+[node name="PlayerNick" type="Node3D" parent="."]
+
+[node name="Nickname" type="Label3D" parent="PlayerNick"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2.1, 0)
+font_size = 48
+outline_size = 8
+billboard = 1
+text = "Player"
+
+[node name="ShieldVFX" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.0, 0)
+visible = false
+mesh = SubResource("SphereMesh_shield")
+material_override = SubResource("ShaderMaterial_shield")
+
+[node name="CombatComponent" type="Node" parent="."]
+script = ExtResource("4_combat")
+
+[node name="HUD" type="CanvasLayer" parent="."]
+layer = 1
+
+[node name="HealthBar" type="ProgressBar" parent="HUD"]
+offset_left = 20.0
+offset_top = 20.0
+offset_right = 220.0
+offset_bottom = 50.0
+max_value = 100.0
+
+[node name="ShieldBar" type="ProgressBar" parent="HUD"]
+offset_left = 20.0
+offset_top = 90.0
+offset_right = 220.0
+offset_bottom = 105.0
+max_value = 100.0
+value = 100.0
+show_percentage = false
+
+[node name="SpecialLabel" type="Label" parent="HUD"]
+offset_left = 20.0
+offset_top = 110.0
+offset_right = 220.0
+offset_bottom = 130.0
+theme_override_font_sizes/font_size = 16
+text = "Special Ready"
+
+[node name="WeaponLabel" type="Label" parent="HUD"]
+offset_left = 20.0
+offset_top = 55.0
+offset_right = 220.0
+offset_bottom = 80.0
+theme_override_font_sizes/font_size = 20
+theme_override_colors/font_color = Color(1, 0.9, 0.4, 1)
+value = 100.0

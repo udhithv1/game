@@ -1,0 +1,295 @@
+class_name StickmanPlayer
+extends CharacterBody3D
+
+enum SkinColor { BLUE, YELLOW, GREEN, RED }
+
+const NORMAL_SPEED: float = 6.0
+const SPRINT_SPEED: float = 10.0
+const AIR_SPEED: float = 6.0
+const JUMP_VELOCITY: float = 7.5
+const FALL_GRAVITY_MULTIPLIER: float = 1.6
+const ROTATION_LERP: float = 0.2
+
+const COLOR_BY_SKIN := {
+	SkinColor.BLUE:   Color(0.35, 0.65, 1.0),
+	SkinColor.YELLOW: Color(1.0, 0.85, 0.30),
+	SkinColor.GREEN:  Color(0.35, 0.85, 0.45),
+	SkinColor.RED:    Color(1.0, 0.40, 0.35),
+}
+
+enum State { IDLE, WALKING, JUMPING, FALLING, SHIELDING, ATTACKING }
+
+@export var skin_color: SkinColor = SkinColor.BLUE
+@export_range(0.0, 4.0, 0.05) var nickname_clearance: float = 2.1
+
+var state: State = State.IDLE
+var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
+var health := 100.0
+var assigned_weapon_id: String = ""
+
+var _was_on_floor := true
+var _is_holding_s := false
+var _is_running_now := false
+
+@onready var nickname: Label3D = $PlayerNick/Nickname
+@onready var _spring_arm_offset: Node3D = $SpringArmOffset
+@onready var _camera: Camera3D = $SpringArmOffset/SpringArm3D/Camera3D
+@onready var _stickman_visual: Node3D = $Stickman
+@onready var _health_bar: ProgressBar = $HUD/HealthBar
+@onready var _weapon_label: Label = $HUD/WeaponLabel
+@onready var _weapon_anchor_r: BoneAttachment3D = $Stickman/StickmanArmature/Skeleton3D/WeaponAnchorR
+@onready var _weapon_anchor_l: BoneAttachment3D = $Stickman/StickmanArmature/Skeleton3D/WeaponAnchorL
+@onready var _combat: CombatComponent = $CombatComponent
+@onready var _anim: AnimationPlayer = $Stickman/AnimationPlayer
+
+var _mesh: MeshInstance3D
+
+const WEAPONS := {
+	"spear": {
+		"name": "Thunder Spear", "damage": 15.0,
+		"scene_path": "res://assets/items/weapons/models/ThunderSpear.glb",
+		"scale": Vector3(0.6, 0.6, 0.6),
+		"rot": Vector3(-90, 180, 0),
+		"pos": Vector3(0, 0, 0)
+	},
+	"hammer": {
+		"name": "Titan Hammer", "damage": 25.0,
+		"scene_path": "res://assets/items/weapons/models/TitanHammer.glb",
+		"scale": Vector3(0.4, 0.4, 0.4),
+		"rot": Vector3(-90, 180, 0),
+		"pos": Vector3(0, 0, 0.1)
+	},
+	"gauntlets": {
+		"name": "Magnetic Gauntlets", "damage": 10.0,
+		"scene_path": "res://assets/items/weapons/models/MagneticGauntlets.glb",
+		"scale": Vector3(1.0, 1.0, 1.0),
+		"rot": Vector3(0, 0, 0),
+		"pos": Vector3.ZERO
+	}
+}
+
+
+func _enter_tree() -> void:
+	set_multiplayer_authority(str(name).to_int())
+
+
+func _ready() -> void:
+	for c in _stickman_visual.find_children("*", "MeshInstance3D", true, false):
+		_mesh = c
+		break
+
+	set_player_skin(skin_color)
+	nickname.visible = true
+	_set_nickname_height(nickname_clearance)
+	_camera.current = is_multiplayer_authority()
+	_health_bar.visible = is_multiplayer_authority()
+	_weapon_label.visible = is_multiplayer_authority()
+
+	_anim.play("Idle")
+
+	if multiplayer.is_server():
+		call_deferred("_assign_weapon")
+
+
+func _assign_weapon() -> void:
+	var keys := WEAPONS.keys()
+	assigned_weapon_id = keys[randi() % keys.size()]
+	sync_weapon.rpc(assigned_weapon_id)
+	_apply_weapon(assigned_weapon_id)
+
+
+@rpc("authority", "reliable")
+func sync_weapon(w: String) -> void:
+	assigned_weapon_id = w
+	_apply_weapon(w)
+
+
+func _apply_weapon(w_id: String) -> void:
+	var w_data = WEAPONS[w_id]
+	_weapon_label.text = w_data.name
+
+	var data = WeaponData.new()
+	data.id = w_id
+	data.display_name = w_data.name
+	data.damage = w_data.damage
+	data.weapon_scene = load(w_data.scene_path)
+	_combat.set_weapon(data)
+
+	for a in [_weapon_anchor_r, _weapon_anchor_l]:
+		for c in a.get_children():
+			c.queue_free()
+
+	if w_id == "gauntlets":
+		_attach_gauntlets(w_data)
+	else:
+		var inst = w_data.scene_path
+		var scene = load(inst) as PackedScene
+		if scene:
+			var wrapper = Node3D.new()
+			wrapper.scale = w_data.scale
+			wrapper.rotation_degrees = w_data.rot
+			wrapper.position = w_data.pos
+			wrapper.add_child(scene.instantiate())
+			_weapon_anchor_r.add_child(wrapper)
+
+
+func _attach_gauntlets(w_data: Dictionary) -> void:
+	var scene = load(w_data.scene_path) as PackedScene
+	if not scene:
+		return
+	var root = scene.instantiate()
+	var meshes: Array = []
+	_collect_meshes(root, meshes)
+	for i in meshes.size():
+		var m = meshes[i]
+		m.get_parent().remove_child(m)
+		var wrapper = Node3D.new()
+		wrapper.scale = w_data.scale
+		wrapper.add_child(m)
+		if i == 0:
+			_weapon_anchor_r.add_child(wrapper)
+		elif i == 1:
+			_weapon_anchor_l.add_child(wrapper)
+	root.queue_free()
+
+
+func _collect_meshes(n: Node, out: Array) -> void:
+	for c in n.get_children():
+		if c is MeshInstance3D:
+			out.append(c)
+		_collect_meshes(c, out)
+
+
+func set_player_skin(color_int: int) -> void:
+	skin_color = color_int as SkinColor
+	if _mesh and _mesh.mesh:
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = COLOR_BY_SKIN.get(skin_color, COLOR_BY_SKIN[SkinColor.BLUE])
+		_mesh.material_override = mat
+
+
+func _set_nickname_height(h: float) -> void:
+	if nickname:
+		nickname.position.y = h
+
+
+func get_current_nickname_height() -> float:
+	return nickname.position.y if nickname else nickname_clearance
+
+
+func apply_synced_nickname_height(h: float) -> void:
+	_set_nickname_height(h)
+
+
+func _physics_process(delta: float) -> void:
+	if multiplayer.has_multiplayer_peer() and not is_multiplayer_authority():
+		return
+
+	var on_floor := is_on_floor()
+
+	if not on_floor:
+		velocity.y -= gravity * (FALL_GRAVITY_MULTIPLIER if velocity.y < 0 else 1.0) * delta
+
+	if on_floor and Input.is_action_just_pressed("jump") and not _combat.is_attacking:
+		velocity.y = JUMP_VELOCITY
+
+	if Input.is_action_just_pressed("attack") and not _combat.is_attacking:
+		_start_attack()
+
+	_move(on_floor)
+	move_and_slide()
+	_update_animation(on_floor)
+
+
+func _start_attack() -> void:
+	state = State.ATTACKING
+	_combat.try_attack()
+	if multiplayer.is_server():
+		pass
+	elif multiplayer.has_multiplayer_peer():
+		request_attack.rpc_id(1)
+
+	await get_tree().create_timer(0.6).timeout
+	if is_instance_valid(self) and state == State.ATTACKING:
+		state = State.IDLE
+
+
+func play_attack_animation() -> void:
+	if _anim.has_animation("Attack1"):
+		_anim.play("Attack1")
+
+
+@rpc("any_peer", "reliable")
+func request_attack() -> void:
+	if not multiplayer.is_server():
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0 and sender != get_multiplayer_authority():
+		return
+	_combat.try_attack()
+
+
+func _move(on_floor: bool) -> void:
+	var input_dir: Vector2 = Input.get_vector("move_right", "move_left", "move_forward", "move_backward")
+	if on_floor and _is_holding_s and input_dir.y > 0:
+		input_dir.y = 0
+
+	var dir := Vector3(-input_dir.x, 0, input_dir.y)
+	if dir.length() > 1.0:
+		dir = dir.normalized()
+	dir = dir.rotated(Vector3.UP, _spring_arm_offset.global_rotation.y)
+
+	_is_running_now = on_floor and Input.is_action_pressed("shift") and dir.length() > 0.05
+	var speed := SPRINT_SPEED if _is_running_now else (NORMAL_SPEED if on_floor else AIR_SPEED)
+	if state == State.ATTACKING:
+		speed *= 0.5
+
+	if dir.length() > 0.01:
+		velocity.x = dir.x * speed
+		velocity.z = dir.z * speed
+		_stickman_visual.rotation.y = lerp_angle(_stickman_visual.rotation.y, atan2(-dir.x, -dir.z), ROTATION_LERP)
+	else:
+		velocity.x = move_toward(velocity.x, 0, speed)
+		velocity.z = move_toward(velocity.z, 0, speed)
+
+
+func _update_animation(on_floor: bool) -> void:
+	if state == State.ATTACKING:
+		return
+	if not on_floor:
+		_anim.play("Fall" if velocity.y < 0 else "Jump")
+	elif velocity.length() > 0.3:
+		_anim.play("Run")
+	else:
+		_anim.play("Idle")
+
+
+func take_damage(amount: float, attacker_id: int) -> void:
+	if not multiplayer.is_server():
+		return
+	health = clampf(health - amount, 0.0, 100.0)
+	sync_health.rpc(health)
+
+
+@rpc("authority", "call_local", "reliable")
+func sync_health(v: float) -> void:
+	health = clampf(v, 0.0, 100.0)
+	_health_bar.value = health
+	if health <= 0.0:
+		_anim.play("Death")
+	else:
+		_anim.play("Hit")
+
+
+# Stubs for level.gd compatibility
+func _sync_inventory_to_owner() -> void:
+	pass
+
+
+func get_inventory():
+	return null
+
+
+@rpc("any_peer", "reliable")
+func request_add_item(_i, _q) -> void:
+	pass

@@ -1,0 +1,21 @@
+# Godot 4+ specific ignores
+.godot/
+
+# Exported binaries
+*.exe
+*.x86_64
+*.apk
+*.aab
+*.ipa
+*.pck
+*.zip
+
+# Import cache
+*.import
+
+# VS Code
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db

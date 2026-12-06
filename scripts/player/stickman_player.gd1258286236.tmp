@@ -1,0 +1,443 @@
+class_name StickmanPlayer
+extends CharacterBody3D
+
+enum SkinColor { BLUE, YELLOW, GREEN, RED }
+
+const NORMAL_SPEED: float = 6.0
+const SPRINT_SPEED: float = 10.0
+const AIR_SPEED: float = 6.0
+const JUMP_VELOCITY: float = 7.5
+const FALL_GRAVITY_MULTIPLIER: float = 1.6
+const ROTATION_LERP: float = 0.2
+
+const SHIELD_DURATION: float = 3.0
+const SHIELD_COOLDOWN: float = 7.0
+
+const COLOR_BY_SKIN := {
+	SkinColor.BLUE:   Color(0.35, 0.65, 1.0),
+	SkinColor.YELLOW: Color(1.0, 0.85, 0.30),
+	SkinColor.GREEN:  Color(0.35, 0.85, 0.45),
+	SkinColor.RED:    Color(1.0, 0.40, 0.35),
+}
+
+enum State { IDLE, WALKING, JUMPING, FALLING, SHIELDING, ATTACKING }
+
+@export var skin_color: SkinColor = SkinColor.BLUE
+@export_range(0.0, 4.0, 0.05) var nickname_clearance: float = 2.1
+
+var state: State = State.IDLE
+var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
+var health := 100.0
+var assigned_weapon_id: String = ""
+
+var is_shielding := false
+var _shield_active_until := 0.0
+var _shield_cooldown_until := 0.0
+var _special_cooldown_until := 0.0
+var _is_holding_s := false
+var _is_running_now := false
+
+@onready var nickname: Label3D = $PlayerNick/Nickname
+@onready var _spring_arm_offset: Node3D = $SpringArmOffset
+@onready var _camera: Camera3D = $SpringArmOffset/SpringArm3D/Camera3D
+@onready var _stickman_visual: Node3D = $Stickman
+@onready var _health_bar: ProgressBar = $HUD/HealthBar
+@onready var _shield_bar: ProgressBar = $HUD/ShieldBar
+@onready var _weapon_label: Label = $HUD/WeaponLabel
+@onready var _special_label: Label = $HUD/SpecialLabel
+@onready var _weapon_anchor_r: BoneAttachment3D = $Stickman/StickmanArmature/Skeleton3D/WeaponAnchorR
+@onready var _weapon_anchor_l: BoneAttachment3D = $Stickman/StickmanArmature/Skeleton3D/WeaponAnchorL
+@onready var _combat: CombatComponent = $CombatComponent
+@onready var _anim: AnimationPlayer = $Stickman/AnimationPlayer
+@onready var _shield_vfx: MeshInstance3D = $ShieldVFX
+
+var _mesh: MeshInstance3D
+
+const WEAPONS := {
+	"spear": {
+		"name": "Thunder Spear", "damage": 15.0,
+		"scene_path": "res://assets/items/weapons/models/ThunderSpear.glb",
+		"scale": Vector3(0.6, 0.6, 0.6),
+		"rot": Vector3(90, 0, 0),
+		"pos": Vector3(0, 0, 0)
+	},
+	"hammer": {
+		"name": "Titan Hammer", "damage": 25.0,
+		"scene_path": "res://assets/items/weapons/models/TitanHammer.glb",
+		"scale": Vector3(0.4, 0.4, 0.4),
+		"rot": Vector3(90, 0, 0),
+		"pos": Vector3(0, 0, 0.1)
+	},
+	"gauntlets": {
+		"name": "Magnetic Gauntlets", "damage": 10.0,
+		"scene_path": "res://assets/items/weapons/models/MagneticGauntlets.glb",
+		"scale": Vector3(1.0, 1.0, 1.0),
+		"rot": Vector3(0, 0, 0),
+		"pos": Vector3.ZERO
+	}
+}
+
+
+func _enter_tree() -> void:
+	set_multiplayer_authority(str(name).to_int())
+
+
+func _ready() -> void:
+	for c in _stickman_visual.find_children("*", "MeshInstance3D", true, false):
+		_mesh = c
+		break
+
+	set_player_skin(skin_color)
+	nickname.visible = true
+	_set_nickname_height(nickname_clearance)
+	_camera.current = is_multiplayer_authority()
+	_health_bar.visible = is_multiplayer_authority()
+	_health_bar.value = health
+	_shield_bar.visible = is_multiplayer_authority()
+	_weapon_label.visible = is_multiplayer_authority()
+	_special_label.visible = is_multiplayer_authority()
+	_shield_vfx.visible = false
+
+	_anim.play("Idle")
+
+	if multiplayer.is_server():
+		call_deferred("_assign_weapon")
+
+
+func _assign_weapon() -> void:
+	var keys := WEAPONS.keys()
+	assigned_weapon_id = keys[randi() % keys.size()]
+	sync_weapon.rpc(assigned_weapon_id)
+	_apply_weapon(assigned_weapon_id)
+
+
+@rpc("authority", "reliable")
+func sync_weapon(w: String) -> void:
+	assigned_weapon_id = w
+	_apply_weapon(w)
+
+
+func _apply_weapon(w_id: String) -> void:
+	var w_data = WEAPONS[w_id]
+	_weapon_label.text = w_data.name
+
+	var data = WeaponData.new()
+	data.id = w_id
+	data.display_name = w_data.name
+	data.damage = w_data.damage
+	data.weapon_scene = load(w_data.scene_path)
+	_combat.set_weapon(data)
+
+	for a in [_weapon_anchor_r, _weapon_anchor_l]:
+		for c in a.get_children():
+			c.queue_free()
+
+	if w_id == "gauntlets":
+		_attach_gauntlets(w_data)
+	else:
+		var scene = load(w_data.scene_path) as PackedScene
+		if scene:
+			var wrapper = Node3D.new()
+			wrapper.scale = w_data.scale
+			wrapper.rotation_degrees = w_data.rot
+			wrapper.position = w_data.pos
+			wrapper.add_child(scene.instantiate())
+			_weapon_anchor_r.add_child(wrapper)
+
+
+func _attach_gauntlets(w_data: Dictionary) -> void:
+	var scene = load(w_data.scene_path) as PackedScene
+	if not scene: return
+	var root = scene.instantiate()
+	var meshes: Array = []
+	_collect_meshes(root, meshes)
+	for i in meshes.size():
+		var m = meshes[i]
+		m.get_parent().remove_child(m)
+		var wrapper = Node3D.new()
+		wrapper.scale = w_data.scale
+		wrapper.add_child(m)
+		if i == 0: _weapon_anchor_r.add_child(wrapper)
+		elif i == 1: _weapon_anchor_l.add_child(wrapper)
+	root.queue_free()
+
+
+func _collect_meshes(n: Node, out: Array) -> void:
+	for c in n.get_children():
+		if c is MeshInstance3D: out.append(c)
+		_collect_meshes(c, out)
+
+
+func set_player_skin(color_int: int) -> void:
+	skin_color = color_int as SkinColor
+	if _mesh and _mesh.mesh:
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = COLOR_BY_SKIN.get(skin_color, COLOR_BY_SKIN[SkinColor.BLUE])
+		_mesh.material_override = mat
+
+
+func _set_nickname_height(h: float) -> void:
+	if nickname: nickname.position.y = h
+
+func get_current_nickname_height() -> float: return nickname.position.y if nickname else nickname_clearance
+func apply_synced_nickname_height(h: float) -> void: _set_nickname_height(h)
+
+
+func _physics_process(delta: float) -> void:
+	if multiplayer.has_multiplayer_peer() and not is_multiplayer_authority():
+		return
+
+	var on_floor := is_on_floor()
+	var now := Time.get_ticks_msec() / 1000.0
+
+	if is_shielding and now >= _shield_active_until:
+		if multiplayer.is_server():
+			_apply_shield_state(false, now + SHIELD_COOLDOWN)
+		else:
+			_is_holding_s = false
+
+	if not on_floor:
+		velocity.y -= gravity * (FALL_GRAVITY_MULTIPLIER if velocity.y < 0 else 1.0) * delta
+
+	if on_floor and Input.is_action_just_pressed("jump") and not _combat.is_attacking and not is_shielding:
+		velocity.y = JUMP_VELOCITY
+
+	if Input.is_action_just_pressed("attack") and not _combat.is_attacking and not is_shielding:
+		_start_attack()
+
+	if Input.is_action_just_pressed("special_attack") and not _combat.is_attacking and not is_shielding:
+		if now >= _special_cooldown_until:
+			_start_special(now)
+
+	_handle_shield_input(on_floor)
+	_move(on_floor)
+	move_and_slide()
+	_update_animation(on_floor)
+	_update_hud(now)
+
+
+func _start_special(now: float) -> void:
+	var cd = 10.0
+	if assigned_weapon_id == "spear": cd = 9.0
+	elif assigned_weapon_id == "hammer": cd = 12.0
+	elif assigned_weapon_id == "gauntlets": cd = 11.0
+	_special_cooldown_until = now + cd
+	state = State.ATTACKING
+	_anim.play("Special")
+
+	if multiplayer.is_server():
+		_execute_special_server()
+	elif multiplayer.has_multiplayer_peer():
+		execute_special.rpc_id(1)
+
+	await get_tree().create_timer(0.8).timeout
+	if is_instance_valid(self) and state == State.ATTACKING:
+		state = State.IDLE
+
+
+@rpc("any_peer", "reliable")
+func execute_special() -> void:
+	if not multiplayer.is_server(): return
+	if multiplayer.get_remote_sender_id() != 0 and multiplayer.get_remote_sender_id() != get_multiplayer_authority(): return
+	_execute_special_server()
+
+
+func _execute_special_server() -> void:
+	if not multiplayer.is_server(): return
+
+	if assigned_weapon_id == "hammer":
+		var targets = get_tree().get_nodes_in_group("Players")
+		for p in targets:
+			if p != self and p is StickmanPlayer:
+				if global_position.distance_to(p.global_position) < 4.0:
+					p.take_damage(25.0, get_multiplayer_authority())
+					sync_special_vfx.rpc("hammer", p.global_position)
+	elif assigned_weapon_id == "spear":
+		await get_tree().create_timer(0.3).timeout
+		if not is_inside_tree(): return
+		var dir = -_stickman_visual.global_transform.basis.z
+		var new_pos = global_position + dir * 3.0
+		global_position = global_position.lerp(new_pos, 0.5)
+		var targets = get_tree().get_nodes_in_group("Players")
+		for p in targets:
+			if p != self and p is StickmanPlayer:
+				if global_position.distance_to(p.global_position) < 2.5:
+					p.take_damage(15.0, get_multiplayer_authority())
+					sync_special_vfx.rpc("spear", p.global_position)
+	elif assigned_weapon_id == "gauntlets":
+		var targets = get_tree().get_nodes_in_group("Players")
+		for p in targets:
+			if p != self and p is StickmanPlayer:
+				if global_position.distance_to(p.global_position) < 7.0:
+					var pull_dir = (global_position - p.global_position).normalized()
+					p.global_position += pull_dir * 2.0
+					p.take_damage(10.0, get_multiplayer_authority())
+					sync_special_vfx.rpc("gauntlets", p.global_position)
+
+
+@rpc("authority", "call_local", "reliable")
+func sync_special_vfx(vfx_type: String, pos: Vector3) -> void:
+	if _anim.has_animation("Special"):
+		_anim.play("Special")
+
+
+func _handle_shield_input(on_floor: bool) -> void:
+	var pressed := Input.is_action_pressed("move_backward")
+	var now := Time.get_ticks_msec() / 1000.0
+
+	if pressed and on_floor and not _is_holding_s and not _combat.is_attacking:
+		if now >= _shield_cooldown_until and not is_shielding:
+			_is_holding_s = true
+			if multiplayer.is_server():
+				_apply_shield_state(true, now + SHIELD_DURATION)
+			else:
+				request_shield.rpc_id(1, true)
+	elif (not pressed or not on_floor) and _is_holding_s:
+		_is_holding_s = false
+		if is_shielding:
+			if multiplayer.is_server():
+				_apply_shield_state(false, now + SHIELD_COOLDOWN)
+			else:
+				request_shield.rpc_id(1, false)
+
+
+@rpc("any_peer", "reliable")
+func request_shield(active: bool) -> void:
+	if not multiplayer.is_server(): return
+	if multiplayer.get_remote_sender_id() != 0 and multiplayer.get_remote_sender_id() != get_multiplayer_authority(): return
+
+	var now := Time.get_ticks_msec() / 1000.0
+	if active:
+		if not is_shielding and now >= _shield_cooldown_until and is_on_floor() and not _combat.is_attacking:
+			_apply_shield_state(true, now + SHIELD_DURATION)
+	else:
+		if is_shielding:
+			_apply_shield_state(false, now + SHIELD_COOLDOWN)
+
+
+func _apply_shield_state(active: bool, time_val: float) -> void:
+	if active:
+		is_shielding = true
+		_shield_active_until = time_val
+	else:
+		is_shielding = false
+		_shield_cooldown_until = time_val
+	sync_shield_state.rpc(is_shielding, _shield_active_until, _shield_cooldown_until)
+
+
+@rpc("authority", "call_local", "reliable")
+func sync_shield_state(active: bool, active_until: float, cooldown_until: float) -> void:
+	is_shielding = active
+	_shield_active_until = active_until
+	_shield_cooldown_until = cooldown_until
+
+	if _shield_vfx:
+		_shield_vfx.visible = is_shielding
+	if is_shielding:
+		_anim.play("Block")
+	elif _anim.current_animation == "Block":
+		_anim.play("Idle")
+
+
+func _update_hud(now: float) -> void:
+	if not is_multiplayer_authority(): return
+	if _shield_bar:
+		if is_shielding:
+			_shield_bar.value = ((_shield_active_until - now) / SHIELD_DURATION) * 100.0
+			_shield_bar.modulate = Color(0.2, 0.8, 1.0)
+		elif now < _shield_cooldown_until:
+			_shield_bar.value = (1.0 - ((_shield_cooldown_until - now) / SHIELD_COOLDOWN)) * 100.0
+			_shield_bar.modulate = Color(0.5, 0.5, 0.5)
+		else:
+			_shield_bar.value = 100.0
+			_shield_bar.modulate = Color(0.2, 0.8, 1.0)
+	if _special_label:
+		if now >= _special_cooldown_until:
+			_special_label.text = "Special Ready [Q]"
+			_special_label.modulate = Color(1, 0.9, 0.4)
+		else:
+			_special_label.text = "Q: " + str(int(ceil(_special_cooldown_until - now))) + "s"
+			_special_label.modulate = Color(0.5, 0.5, 0.5)
+
+
+func _start_attack() -> void:
+	state = State.ATTACKING
+	_combat.try_attack()
+	if not multiplayer.is_server() and multiplayer.has_multiplayer_peer():
+		request_attack.rpc_id(1)
+
+	await get_tree().create_timer(0.6).timeout
+	if is_instance_valid(self) and state == State.ATTACKING:
+		state = State.IDLE
+
+
+func play_attack_animation() -> void:
+	if _anim.has_animation("Attack1"): _anim.play("Attack1")
+
+
+@rpc("any_peer", "reliable")
+func request_attack() -> void:
+	if not multiplayer.is_server(): return
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 0 and sender != get_multiplayer_authority(): return
+	_combat.try_attack()
+
+
+func _move(on_floor: bool) -> void:
+	var input_dir: Vector2 = Input.get_vector("move_right", "move_left", "move_forward", "move_backward")
+	if on_floor and _is_holding_s and input_dir.y > 0: input_dir.y = 0
+
+	var dir := Vector3(-input_dir.x, 0, input_dir.y)
+	if dir.length() > 1.0: dir = dir.normalized()
+	dir = dir.rotated(Vector3.UP, _spring_arm_offset.global_rotation.y)
+
+	_is_running_now = on_floor and Input.is_action_pressed("shift") and dir.length() > 0.05
+	var speed := SPRINT_SPEED if _is_running_now else (NORMAL_SPEED if on_floor else AIR_SPEED)
+	if state == State.ATTACKING or is_shielding: speed *= 0.5
+
+	if dir.length() > 0.01:
+		velocity.x = dir.x * speed
+		velocity.z = dir.z * speed
+		_stickman_visual.rotation.y = lerp_angle(_stickman_visual.rotation.y, atan2(-dir.x, -dir.z), ROTATION_LERP)
+	else:
+		velocity.x = move_toward(velocity.x, 0, speed)
+		velocity.z = move_toward(velocity.z, 0, speed)
+
+
+func _update_animation(on_floor: bool) -> void:
+	if state == State.ATTACKING or is_shielding: return
+	if not on_floor: _anim.play("Fall" if velocity.y < 0 else "Jump")
+	elif velocity.length() > 0.3: _anim.play("Run")
+	else: _anim.play("Idle")
+
+
+func take_damage(amount: float, attacker_id: int) -> void:
+	if not multiplayer.is_server(): return
+	if is_shielding: return
+	health = clampf(health - amount, 0.0, 100.0)
+	sync_health.rpc(health)
+
+
+@rpc("authority", "call_local", "reliable")
+func sync_health(v: float) -> void:
+	health = clampf(v, 0.0, 100.0)
+	_health_bar.value = health
+	if health <= 0.0: _anim.play("Death")
+	else: _anim.play("Hit")
+
+
+# Stubs
+func _sync_inventory_to_owner() -> void: pass
+func get_inventory(): return null
+@rpc("any_peer", "reliable") func request_add_item(_i, _q) -> void: pass
+
+
+func _spawn_vfx(script, pos: Vector3) -> void:
+	if script == null:
+		return
+	var vfx = script.new()
+	var root = get_tree().current_scene
+	if root == null:
+		root = self
+	root.add_child(vfx)
+	vfx.global_position = pos

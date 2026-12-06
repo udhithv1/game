@@ -1,0 +1,59 @@
+class_name CombatComponent
+extends Node
+
+signal attack_started
+signal attack_ended
+
+var current_weapon: WeaponData
+var is_attacking := false
+var _attack_id := 0
+var _hit_targets: Array = []
+var _current_hitbox: Area3D
+
+@onready var _player: StickmanPlayer = get_parent()
+@onready var _hitbox: Area3D = _player.get_node("Hitbox")
+
+func set_weapon(data: WeaponData) -> void:
+	current_weapon = data
+	_update_hitbox_size()
+
+func _update_hitbox_size() -> void:
+	if not _hitbox or not current_weapon: return
+	var shape = SphereShape3D.new()
+	if current_weapon.id == "spear": shape.radius = 1.6
+	elif current_weapon.id == "hammer": shape.radius = 1.4
+	else: shape.radius = 0.8
+	_hitbox.get_node("CollisionShape3D").shape = shape
+
+func try_attack() -> void:
+	if is_attacking or not current_weapon: return
+	is_attacking = true
+	_hit_targets.clear()
+	_attack_id += 1
+	attack_started.emit()
+	
+	_player.play_attack_animation()
+	
+	await get_tree().create_timer(current_weapon.windup_time).timeout
+	if not is_attacking: return
+	
+	_hitbox.monitoring = true
+	if multiplayer.is_server():
+		_server_check_hits()
+	
+	await get_tree().create_timer(current_weapon.active_time).timeout
+	_hitbox.monitoring = false
+	
+	await get_tree().create_timer(current_weapon.recovery_time).timeout
+	if is_attacking:
+		is_attacking = false
+		attack_ended.emit()
+
+func _server_check_hits(attack_id: int) -> void:
+	var areas = _hitbox.get_overlapping_areas()
+	for area in areas:
+		if area.name == "Hurtbox":
+			var target = area.get_parent()
+			if target != _player and not _hit_targets.has(target) and target.has_method("take_damage"):
+				_hit_targets.append(target)
+				target.take_damage(current_weapon.damage, _player.get_multiplayer_authority())

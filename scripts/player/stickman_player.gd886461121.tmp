@@ -1,0 +1,318 @@
+class_name StickmanPlayer
+extends CharacterBody3D
+
+enum SkinColor { BLUE, YELLOW, GREEN, RED }
+
+# ---- Movement tuning (all configurable) ----
+@export var ground_speed: float = 6.0
+@export var air_speed: float = 5.0
+@export var accel: float = 20.0
+@export var decel: float = 18.0
+@export var jump_velocity: float = 7.0
+@export var gravity_multiplier: float = 1.6
+
+# ---- Shield timings (state exposed, logic is downstream) ----
+const SHIELD_DURATION := 3.0
+const SHIELD_COOLDOWN := 7.0
+
+const ALLOWED_ANIMATION_STATES := {
+	&"Idle": true, &"Run": true, &"Jump": true, &"Fall": true,
+	&"Attack1": true, &"Special": true, &"Hit": true,
+	&"Block": true, &"Death": true,
+}
+
+const COLOR_BY_SKIN := {
+	SkinColor.BLUE:   Color(0.35, 0.65, 1.0),
+	SkinColor.YELLOW: Color(1.0, 0.85, 0.30),
+	SkinColor.GREEN:  Color(0.35, 0.85, 0.45),
+	SkinColor.RED:    Color(1.0, 0.40, 0.35),
+}
+
+# ---- Movement state enum (extensible for future systems) ----
+enum State { IDLE, WALKING, JUMPING, FALLING, LANDING, SHIELDING, ATTACKING }
+
+signal shield_input_pressed
+signal shield_input_released
+
+@export var skin_color: SkinColor = SkinColor.BLUE
+@export_range(0.0, 4.0, 0.05) var nickname_clearance: float = 2.1
+
+var state: State = State.IDLE
+var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
+
+# Exposed for downstream systems (shield/health stubs — do not implement gameplay yet)
+var is_shielding := false
+var health := 100.0
+
+# Internal
+var _current_speed: float = 0.0
+var _was_on_floor := true
+var _server_anim_tokens := 6.0
+var _server_anim_last_msec := 0
+var _anim_sequence := 0
+var _last_applied_seq := 0
+var _last_requested_anim: StringName = &""
+var _shield_active_until := 0.0
+var _shield_cooldown_until := 0.0
+var _is_holding_s := false
+
+@onready var nickname: Label3D = $PlayerNick/Nickname
+@onready var _spring_arm_offset: Node3D = $SpringArmOffset
+@onready var _camera: Camera3D = $SpringArmOffset/SpringArm3D/Camera3D
+
+var _skeleton: Skeleton3D
+var _mesh: MeshInstance3D
+var _anim: AnimationPlayer
+
+
+func _enter_tree() -> void:
+	set_multiplayer_authority(str(name).to_int())
+
+
+func _ready() -> void:
+	# Find nodes by type — robust against GLB hierarchy quirks
+	for c in find_children("*", "Skeleton3D", true, false):
+		_skeleton = c
+		break
+	if _skeleton:
+		for c in _skeleton.find_children("*", "MeshInstance3D", true, false):
+			_mesh = c
+			break
+	for c in find_children("*", "AnimationPlayer", true, false):
+		_anim = c
+		break
+
+	set_player_skin(skin_color)
+	if nickname:
+		nickname.visible = true
+		_set_nickname_height(nickname_clearance)
+	if _camera:
+		_camera.current = is_multiplayer_authority()
+	_play_local(&"Idle", true)
+
+
+func set_player_skin(color_int: int) -> void:
+	skin_color = color_int as SkinColor
+	if _mesh and _mesh.mesh:
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = COLOR_BY_SKIN.get(skin_color, COLOR_BY_SKIN[SkinColor.BLUE])
+		mat.roughness = 0.55
+		mat.metallic = 0.05
+		_mesh.material_override = mat
+
+
+func _set_nickname_height(h: float) -> void:
+	if nickname:
+		nickname.position.y = h
+
+
+func get_current_nickname_height() -> float:
+	return nickname.position.y if nickname else nickname_clearance
+
+
+func apply_synced_nickname_height(h: float) -> void:
+	_set_nickname_height(h)
+
+
+# ---- Physics / movement ----
+func _physics_process(delta: float) -> void:
+	if not multiplayer.has_multiplayer_peer() or not is_multiplayer_authority():
+		# Non-authority peers get position from MultiplayerSynchronizer — do not simulate.
+		return
+
+	var on_floor_now := is_on_floor()
+	if not on_floor_now:
+		_apply_gravity(delta)
+
+	# Landing detection
+	if not _was_on_floor and on_floor_now:
+		state = State.LANDING
+	_was_on_floor = on_floor_now
+
+	# Jump
+	if on_floor_now and Input.is_action_just_pressed("jump"):
+		velocity.y = jump_velocity
+		state = State.JUMPING
+		_request_animation(&"Jump", true)
+
+	# Attack input — placeholder, forwards to _start_attack()
+	if Input.is_action_just_pressed("attack"):
+		_start_attack()
+
+	# Shield input (S-key on floor) — only emits signals, no shield logic
+	_handle_shield_input(on_floor_now)
+
+	# Movement direction (camera-relative)
+	var input_dir: Vector2 = Input.get_vector("move_left", "move_right", "move_forward", "move_backward")
+	# While holding S on the ground, suppress backward movement (shield priority)
+	if on_floor_now and _is_holding_s and input_dir.y > 0:
+		input_dir.y = 0
+
+	var dir := Vector3(input_dir.x, 0, input_dir.y)
+	if dir.length() > 1.0:
+		dir = dir.normalized()
+	dir = dir.rotated(Vector3.UP, _spring_arm_offset.rotation.y) if _spring_arm_offset else dir
+
+	var target_speed := (ground_speed if on_floor_now else air_speed)
+	var target := dir * target_speed
+
+	# Smooth accel/decel
+	var a := accel if dir.length() > 0.01 else decel
+	velocity.x = move_toward(velocity.x, target.x, a * delta)
+	velocity.z = move_toward(velocity.z, target.z, a * delta)
+
+	# Face movement direction
+	if dir.length() > 0.05:
+		rotation.y = lerp_angle(rotation.y, atan2(-velocity.x, -velocity.z), 0.2)
+
+	move_and_slide()
+	_update_state(on_floor_now)
+	_apply_movement_animation(on_floor_now)
+
+
+func _apply_gravity(delta: float) -> void:
+	if is_on_floor():
+		return
+	var mult := gravity_multiplier if velocity.y < 0 else 1.0
+	velocity.y -= gravity * mult * delta
+
+
+func _update_state(on_floor: bool) -> void:
+	if state == State.ATTACKING:
+		return
+	if not on_floor:
+		state = State.JUMPING if velocity.y > 0.1 else State.FALLING
+	elif Vector2(velocity.x, velocity.z).length() > 0.3:
+		state = State.WALKING
+	else:
+		state = State.IDLE
+
+
+func _handle_shield_input(on_floor: bool) -> void:
+	var now := Time.get_ticks_msec() / 1000.0
+	var pressed := Input.is_action_pressed("move_backward")
+
+	# Only treat as shield input when grounded
+	if pressed and on_floor and not _is_holding_s:
+		_is_holding_s = true
+		shield_input_pressed.emit()
+		# Downstream shield system will decide whether it actually activates.
+		# Here we only expose the event.
+	elif (not pressed or not on_floor) and _is_holding_s:
+		_is_holding_s = false
+		shield_input_released.emit()
+
+
+func _start_attack() -> void:
+	# Placeholder: plays Attack1 animation. Damage/weapon will hook in later.
+	if state == State.ATTACKING:
+		return
+	state = State.ATTACKING
+	_request_animation(&"Attack1", true)
+	await get_tree().create_timer(0.65).timeout
+	if is_instance_valid(self):
+		state = State.IDLE
+
+
+# ---- Animation ----
+func _apply_movement_animation(on_floor: bool) -> void:
+	if state == State.ATTACKING:
+		return
+	var anim: StringName
+	if not on_floor:
+		anim = &"Fall" if velocity.y < 0 else &"Jump"
+	elif Vector2(velocity.x, velocity.z).length() > 0.3:
+		anim = &"Run"
+	else:
+		anim = &"Idle"
+	_request_animation(anim, false)
+
+
+func _play_local(state_name: StringName, restart: bool) -> void:
+	if not _anim or not _anim.has_animation(state_name):
+		return
+	if not restart and _last_requested_anim == state_name and _anim.is_playing():
+		return
+	_last_requested_anim = state_name
+	_anim.play(state_name)
+
+
+func _request_animation(state_name: StringName, restart: bool) -> void:
+	if not ALLOWED_ANIMATION_STATES.has(state_name):
+		return
+	if not restart and _last_requested_anim == state_name:
+		return
+	_play_local(state_name, restart)
+	if multiplayer.is_server():
+		request_animation_state(state_name)
+	else:
+		request_animation_state.rpc_id(1, state_name)
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_animation_state(state_name: StringName) -> void:
+	if not multiplayer.is_server() or not _is_owner_request():
+		return
+	if not ALLOWED_ANIMATION_STATES.has(state_name):
+		return
+	if not _consume_anim_token():
+		return
+	_anim_sequence += 1
+	sync_animation_state.rpc(state_name, _anim_sequence)
+	sync_animation_state(state_name, _anim_sequence)
+
+
+func _consume_anim_token() -> bool:
+	var now := Time.get_ticks_msec()
+	if _server_anim_last_msec == 0:
+		_server_anim_last_msec = now
+	else:
+		var dt := (now - _server_anim_last_msec) / 1000.0
+		_server_anim_tokens = minf(6.0, _server_anim_tokens + dt * 10.0)
+		_server_anim_last_msec = now
+	if _server_anim_tokens < 1.0:
+		return false
+	_server_anim_tokens -= 1.0
+	return true
+
+
+@rpc("authority", "call_local", "reliable")
+func sync_animation_state(state_name: StringName, seq: int) -> void:
+	if seq <= _last_applied_seq:
+		return
+	_last_applied_seq = seq
+	if not ALLOWED_ANIMATION_STATES.has(state_name):
+		return
+	if is_multiplayer_authority():
+		return
+	_play_local(state_name, true)
+
+
+func _is_owner_request() -> bool:
+	return multiplayer.get_remote_sender_id() == get_multiplayer_authority()
+
+
+# ---- Stubs required by level.gd / future systems ----
+func _sync_inventory_to_owner() -> void:
+	pass
+
+
+func get_inventory():
+	return null
+
+
+@rpc("any_peer", "reliable")
+func request_add_item(_item_id: String, _qty: int) -> void:
+	pass
+
+
+func play_hit_reaction() -> void:
+	_request_animation(&"Hit", true)
+
+
+func play_death() -> void:
+	_request_animation(&"Death", true)
+
+
+func set_health(v: float) -> void:
+	health = clampf(v, 0.0, 100.0)

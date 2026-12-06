@@ -1,0 +1,282 @@
+class_name StickmanPlayer
+extends CharacterBody3D
+
+enum SkinColor { BLUE, YELLOW, GREEN, RED }
+
+const NORMAL_SPEED = 6.0
+const JUMP_VELOCITY = 7.5
+const FALL_GRAVITY_MULTIPLIER = 1.6
+const BASE_NICKNAME_HEIGHT := 2.1
+const SERVER_ANIMATION_REQUESTS_PER_SECOND := 10.0
+const SERVER_ANIMATION_REQUEST_BURST := 6.0
+
+const SHIELD_DURATION := 3.0
+const SHIELD_COOLDOWN := 7.0
+
+const ALLOWED_ANIMATION_STATES := {
+	&"Idle": true, &"Run": true, &"Jump": true, &"Fall": true,
+	&"Attack1": true, &"Special": true, &"Hit": true,
+	&"Block": true, &"Death": true,
+}
+
+const COLOR_BY_SKIN := {
+	SkinColor.BLUE: Color(0.35, 0.65, 1.0),
+	SkinColor.YELLOW: Color(1.0, 0.85, 0.30),
+	SkinColor.GREEN: Color(0.35, 0.85, 0.45),
+	SkinColor.RED: Color(1.0, 0.40, 0.35),
+}
+
+@export var skin_color: SkinColor = SkinColor.BLUE
+
+var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
+var can_double_jump := true
+var has_double_jumped := false
+var is_attacking := false
+
+# Shield state (authoritative server-side timing, replicated)
+var is_shielding := false
+var shield_cooldown_until := 0.0
+var _shield_active_until := 0.0
+
+# Health (stub — combat system will fill this in)
+var health := 100.0
+
+var _current_speed: float = NORMAL_SPEED
+var _animation_sequence := 0
+var _last_applied_animation_sequence := 0
+var _last_requested_animation: StringName = &""
+var _server_animation_request_tokens := SERVER_ANIMATION_REQUEST_BURST
+var _last_server_animation_token_update_msec := 0
+var _spawn_point := Vector3(0, 2, 0)
+
+@onready var nickname: Label3D = $PlayerNick/Nickname
+@onready var _spring_arm_offset: Node3D = $SpringArmOffset
+@onready var _camera: Camera3D = $SpringArmOffset/SpringArm3D/Camera3D
+
+var _skeleton: Skeleton3D
+var _mesh: MeshInstance3D
+var _anim: AnimationPlayer
+var _weapon_anchor_r: BoneAttachment3D
+var _weapon_anchor_l: BoneAttachment3D
+
+
+func _enter_tree() -> void:
+	set_multiplayer_authority(str(name).to_int())
+	if _camera:
+		_camera.current = is_multiplayer_authority()
+
+
+func _ready() -> void:
+	set_player_skin(skin_color)
+	nickname.visible = true
+	_set_nickname_height(BASE_NICKNAME_HEIGHT)
+	if _camera:
+		_camera.current = is_multiplayer_authority()
+	_play_local(&"Idle", true)
+
+
+func set_player_skin(color_int: int) -> void:
+	skin_color = color_int as SkinColor
+	var col: Color = COLOR_BY_SKIN.get(skin_color, COLOR_BY_SKIN[SkinColor.BLUE])
+	if _mesh and _mesh.mesh:
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = col
+		mat.roughness = 0.55
+		mat.metallic = 0.1
+		_mesh.material_override = mat
+
+
+func _set_nickname_height(h: float) -> void:
+	if nickname:
+		nickname.position.y = h
+
+
+func _physics_process(delta: float) -> void:
+	if not multiplayer.has_multiplayer_peer() or not is_multiplayer_authority():
+		return
+
+	if not is_on_floor():
+		var mult := FALL_GRAVITY_MULTIPLIER if velocity.y < 0 else 1.0
+		velocity.y -= gravity * mult * delta
+	else:
+		can_double_jump = true
+		has_double_jumped = false
+
+	# Attack lock — still apply gravity/movement damping
+	if is_attacking:
+		velocity.x = move_toward(velocity.x, 0, _current_speed)
+		velocity.z = move_toward(velocity.z, 0, _current_speed)
+		move_and_slide()
+		return
+
+	# Jump / double-jump
+	if Input.is_action_just_pressed("jump"):
+		if is_on_floor():
+			velocity.y = JUMP_VELOCITY
+			_play_local(&"Jump", true)
+		elif can_double_jump and not has_double_jumped:
+			velocity.y = JUMP_VELOCITY
+			has_double_jumped = true
+			can_double_jump = false
+			_play_local(&"Jump", true)
+
+	# Attack (LMB)
+	if Input.is_action_just_pressed("attack") and is_on_floor() and not is_attacking:
+		_start_attack()
+		return
+
+	# Shield — hold S on floor
+	_update_shield_state()
+
+	# Movement
+	var input_dir: Vector2 = Input.get_vector("move_left", "move_right", "move_forward", "move_backward")
+	# Block backward movement while shield is being held on ground
+	if is_shielding and is_on_floor() and input_dir.y > 0:
+		input_dir.y = 0
+
+	var dir := Vector3(input_dir.x, 0, input_dir.y).normalized()
+	dir = dir.rotated(Vector3.UP, _spring_arm_offset.rotation.y)
+	if dir.length() > 0.05:
+		velocity.x = dir.x * _current_speed
+		velocity.z = dir.z * _current_speed
+		# face direction
+		rotation.y = lerp_angle(rotation.y, atan2(-velocity.x, -velocity.z), 0.2)
+	else:
+		velocity.x = move_toward(velocity.x, 0, _current_speed)
+		velocity.z = move_toward(velocity.z, 0, _current_speed)
+
+	move_and_slide()
+	_apply_movement_anim()
+
+
+func _update_shield_state() -> void:
+	var now := Time.get_ticks_msec() / 1000.0
+	var holding_s := Input.is_action_pressed("move_backward") and is_on_floor()
+	var can_shield := holding_s and now >= shield_cooldown_until and not is_shielding
+
+	if can_shield:
+		is_shielding = true
+		_shield_active_until = now + SHIELD_DURATION
+		_request_animation_state(&"Block", true)
+	elif is_shielding and (now >= _shield_active_until or not holding_s):
+		is_shielding = false
+		shield_cooldown_until = now + SHIELD_COOLDOWN
+		_request_animation_state(&"Idle", true)
+
+
+func _start_attack() -> void:
+	is_attacking = true
+	velocity.x = 0
+	velocity.z = 0
+	_request_animation_state(&"Attack1", true)
+	get_tree().create_timer(0.65).timeout.connect(_on_attack_done)
+
+
+func _on_attack_done() -> void:
+	if is_instance_valid(self):
+		is_attacking = false
+
+
+func _apply_movement_anim() -> void:
+	if is_attacking or is_shielding:
+		return
+	var state: StringName
+	if not is_on_floor():
+		state = &"Fall" if velocity.y < 0 else &"Jump"
+	elif velocity.length() > 0.3:
+		state = &"Run"
+	else:
+		state = &"Idle"
+	_request_animation_state(state, false)
+
+
+# ---- Animation sync (server-authoritative) ----
+func _play_local(state: StringName, restart: bool) -> void:
+	if not _anim or not _anim.has_animation(state):
+		return
+	if not restart and _last_requested_animation == state and _anim.is_playing():
+		return
+	_last_requested_animation = state
+	_anim.play(state)
+
+
+func _request_animation_state(state: StringName, restart: bool) -> void:
+	if not ALLOWED_ANIMATION_STATES.has(state):
+		return
+	if not restart and _last_requested_animation == state:
+		return
+	_play_local(state, restart)
+	if multiplayer.is_server():
+		request_animation_state(state)
+	else:
+		request_animation_state.rpc_id(1, state)
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_animation_state(state: StringName) -> void:
+	if not multiplayer.is_server() or not _is_owner_request():
+		return
+	if not ALLOWED_ANIMATION_STATES.has(state):
+		return
+	if not _consume_animation_token():
+		return
+	_animation_sequence += 1
+	sync_animation_state.rpc(state, _animation_sequence)
+	sync_animation_state(state, _animation_sequence)
+
+
+func _consume_animation_token() -> bool:
+	var now := Time.get_ticks_msec()
+	if _last_server_animation_token_update_msec == 0:
+		_last_server_animation_token_update_msec = now
+	else:
+		var dt := (now - _last_server_animation_token_update_msec) / 1000.0
+		_server_animation_request_tokens = minf(
+			SERVER_ANIMATION_REQUEST_BURST,
+			_server_animation_request_tokens + dt * SERVER_ANIMATION_REQUESTS_PER_SECOND)
+		_last_server_animation_token_update_msec = now
+	if _server_animation_request_tokens < 1.0:
+		return false
+	_server_animation_request_tokens -= 1.0
+	return true
+
+
+@rpc("authority", "call_local", "reliable")
+func sync_animation_state(state: StringName, seq: int) -> void:
+	if seq <= _last_applied_animation_sequence:
+		return
+	_last_applied_animation_sequence = seq
+	if not ALLOWED_ANIMATION_STATES.has(state):
+		return
+	if is_multiplayer_authority():
+		return
+	_play_local(state, true)
+
+
+func _is_owner_request() -> bool:
+	return multiplayer.get_remote_sender_id() == get_multiplayer_authority()
+
+
+# ---- External helpers (used by level.gd) ----
+func _sync_inventory_to_owner() -> void:
+	pass  # no-op for now
+
+
+func get_weapon_anchor_right() -> BoneAttachment3D:
+	return _weapon_anchor_r
+
+
+func get_weapon_anchor_left() -> BoneAttachment3D:
+	return _weapon_anchor_l
+
+
+func play_hit_reaction() -> void:
+	_request_animation_state(&"Hit", true)
+
+
+func play_death() -> void:
+	_request_animation_state(&"Death", true)
+
+
+func set_health(v: float) -> void:
+	health = clampf(v, 0.0, 100.0)
